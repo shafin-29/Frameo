@@ -1,7 +1,11 @@
+"use client"
+
+import * as React from "react"
 import Link from "next/link"
 import { SearchIcon, XIcon } from "lucide-react"
 
 import { PresetCard } from "@/components/frameo/preset-card"
+import { useVideoStudio } from "@/components/frameo/video-studio-provider"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -13,6 +17,17 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { PRESET_MODEL_TABS, STUDIO_PRESETS } from "@/lib/frameo-data"
 
 export default function VideoPresetsPage() {
+  const { selectedPreset, setSelectedPreset } = useVideoStudio()
+  const [query, setQuery] = React.useState("")
+
+  const filteredPresets = React.useMemo(() => {
+    const q = query.trim().toLowerCase()
+    if (!q) return STUDIO_PRESETS
+    return STUDIO_PRESETS.filter((preset) =>
+      preset.name.toLowerCase().includes(q)
+    )
+  }, [query])
+
   return (
     <div className="flex flex-1 flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -44,7 +59,8 @@ export default function VideoPresetsPage() {
               type="search"
               placeholder="Search presets"
               aria-label="Search presets"
-              readOnly
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
             />
           </InputGroup>
 
@@ -61,8 +77,14 @@ export default function VideoPresetsPage() {
       </div>
 
       <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5">
-        {STUDIO_PRESETS.map((preset) => (
-          <PresetCard key={preset.id} preset={preset} href="/video" />
+        {filteredPresets.map((preset) => (
+          <PresetCard
+            key={preset.id}
+            preset={preset}
+            href="/video"
+            selected={selectedPreset.id === preset.id}
+            onClick={() => setSelectedPreset(preset)}
+          />
         ))}
       </div>
     </div>
