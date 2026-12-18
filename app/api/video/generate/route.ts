@@ -1,40 +1,12 @@
 import { NextResponse } from "next/server"
-import {
-  experimental_generateVideo as generateVideo,
-  NoVideoGeneratedError,
-} from "ai"
+import { tasks } from "@trigger.dev/sdk"
 
+import type { generateVideoTask } from "@/src/trigger/generate-video"
 import {
-  getSeedanceModelSpec,
-  isValidHttpUrl,
-  RESOLUTION_MAP,
-  SEEDANCE_MODELS,
-  VIDEO_ASPECT_RATIOS,
+  normalizeGenerateVideoRequest,
   type GenerateVideoRequestPayload,
-  type SeedanceModelId,
-  type VideoAspectRatio,
-  type VideoResolutionTier,
+  type TriggerVideoGenerationResponse,
 } from "@/lib/video-models"
-
-export const maxDuration = 300
-
-function isAllowedModel(value: unknown): value is SeedanceModelId {
-  return (
-    typeof value === "string" &&
-    SEEDANCE_MODELS.some((model) => model.id === value)
-  )
-}
-
-function isAllowedAspectRatio(value: unknown): value is VideoAspectRatio {
-  return (
-    typeof value === "string" &&
-    VIDEO_ASPECT_RATIOS.some((ratio) => ratio.value === value)
-  )
-}
-
-function isAllowedResolution(value: unknown): value is VideoResolutionTier {
-  return value === "480p" || value === "720p" || value === "1080p"
-}
 
 export async function POST(req: Request) {
   let body: GenerateVideoRequestPayload
@@ -47,12 +19,9 @@ export async function POST(req: Request) {
     )
   }
 
-  const prompt = typeof body.prompt === "string" ? body.prompt.trim() : ""
-  if (!prompt) {
-    return NextResponse.json(
-      { error: "Please enter a prompt describing the video to generate." },
-      { status: 400 }
-    )
+  const normalized = normalizeGenerateVideoRequest(body)
+  if (!normalized.ok) {
+    return NextResponse.json({ error: normalized.error }, { status: 400 })
   }
 
   const hasGatewayAuth =
@@ -68,153 +37,77 @@ export async function POST(req: Request) {
     )
   }
 
-  const modelId: SeedanceModelId = isAllowedModel(body.model)
-    ? body.model
-    : "bytedance/seedance-2.5"
-  const modelSpec = getSeedanceModelSpec(modelId)
-
-  const requestedResolution: VideoResolutionTier = isAllowedResolution(
-    body.resolution
-  )
-    ? body.resolution
-    : "720p"
-  const effectiveResolution: VideoResolutionTier = (
-    modelSpec.supportedResolutions as readonly string[]
-  ).includes(requestedResolution)
-    ? requestedResolution
-    : "720p"
-
-  const rawDuration =
-    typeof body.duration === "number" ? Math.round(body.duration) : 5
-  const duration = Math.min(30, Math.max(4, rawDuration))
-
-  const generateAudio =
-    typeof body.generateAudio === "boolean" ? body.generateAudio : true
-
-  const frameImages: Array<{
-    image: string
-    frameType: "first_frame" | "last_frame"
-  }> = []
-
-  const firstFrameUrl =
-    typeof body.firstFrameUrl === "string" ? body.firstFrameUrl.trim() : ""
-  const lastFrameUrl =
-    typeof body.lastFrameUrl === "string" ? body.lastFrameUrl.trim() : ""
-
-  if (firstFrameUrl) {
-    if (!isValidHttpUrl(firstFrameUrl)) {
-      return NextResponse.json(
-        { error: "Start frame must be a valid http(s) image URL." },
-        { status: 400 }
-      )
-    }
-    frameImages.push({ image: firstFrameUrl, frameType: "first_frame" })
+  if (!process.env.TRIGGER_SECRET_KEY) {
+    return NextResponse.json(
+      {
+        error:
+          "TRIGGER_SECRET_KEY is not configured. Add your Trigger.dev Development secret key to .env.local.",
+      },
+      { status: 500 }
+    )
   }
 
-  if (lastFrameUrl) {
-    if (!isValidHttpUrl(lastFrameUrl)) {
-      return NextResponse.json(
-        { error: "End frame must be a valid http(s) image URL." },
-        { status: 400 }
-      )
-    }
-    if (!firstFrameUrl) {
-      return NextResponse.json(
-        { error: "Provide a Start frame URL when using an End frame URL." },
-        { status: 400 }
-      )
-    }
-    frameImages.push({ image: lastFrameUrl, frameType: "last_frame" })
+  const input = normalized.data
+  const firstFrameUrl = input.frameImages.find(
+    (frame) => frame.frameType === "first_frame"
+  )?.image
+  const lastFrameUrl = input.frameImages.find(
+    (frame) => frame.frameType === "last_frame"
+  )?.image
+
+  const taskPayload: GenerateVideoRequestPayload = {
+    prompt: input.prompt,
+    model: input.model,
+    duration: input.duration,
+    aspectRatio:
+      input.aspectRatio === "adaptive" ? body.aspectRatio : input.aspectRatio,
+    resolution: input.resolution,
+    generateAudio: input.generateAudio,
+    presetName: input.presetName,
+    ...(firstFrameUrl ? { firstFrameUrl } : {}),
+    ...(lastFrameUrl ? { lastFrameUrl } : {}),
+    ...(input.seed !== undefined ? { seed: input.seed } : {}),
   }
-
-  // Seedance inherits output ratio from input frames and rejects explicit ratios on I2V/FLF.
-  const aspectRatio: VideoAspectRatio | "adaptive" =
-    frameImages.length > 0
-      ? "adaptive"
-      : isAllowedAspectRatio(body.aspectRatio)
-        ? body.aspectRatio
-        : "16:9"
-
-  const seed =
-    typeof body.seed === "number" && Number.isInteger(body.seed)
-      ? body.seed
-      : undefined
 
   try {
-    const result = await generateVideo({
-      model: modelId,
-      prompt,
-      duration,
-      aspectRatio,
-      resolution: RESOLUTION_MAP[effectiveResolution],
-      generateAudio,
-      ...(frameImages.length > 0 ? { frameImages } : {}),
-      ...(seed !== undefined ? { seed } : {}),
-      poll: {
-        intervalMs: 5000,
-        timeoutMs: 600000,
+    const handle = await tasks.trigger<typeof generateVideoTask>(
+      "generate-video",
+      taskPayload
+    )
+
+    const response: TriggerVideoGenerationResponse = {
+      runId: handle.id,
+      publicAccessToken: handle.publicAccessToken,
+      taskIdentifier: handle.taskIdentifier,
+      request: {
+        model: input.model,
+        modelLabel: input.modelLabel,
+        presetName: input.presetName,
+        duration: input.duration,
+        aspectRatio: input.aspectRatio,
+        resolution: input.resolution,
+        generateAudio: input.generateAudio,
       },
-      abortSignal: req.signal,
-    })
-
-    const video = result.videos[0]
-    if (!video) {
-      return NextResponse.json(
-        { error: "No video was returned by the model." },
-        { status: 502 }
-      )
     }
 
-    const mediaType = video.mediaType || "video/mp4"
-    const dataUrl = `data:${mediaType};base64,${video.base64}`
-
-    return NextResponse.json({
-      id: crypto.randomUUID(),
-      model: modelId,
-      modelLabel: modelSpec.label,
-      presetName:
-        typeof body.presetName === "string" && body.presetName.trim()
-          ? body.presetName.trim()
-          : "GENERAL",
-      prompt,
-      duration,
-      aspectRatio,
-      resolution: effectiveResolution,
-      generateAudio,
-      createdAt: new Date().toLocaleDateString("en-US", {
-        month: "short",
-        day: "numeric",
-        year: "numeric",
-      }),
-      dataUrl,
-      mediaType,
-      warnings: result.warnings,
-    })
+    return NextResponse.json(response, { status: 202 })
   } catch (error) {
-    if (
-      req.signal.aborted ||
-      (error instanceof Error && error.name === "AbortError")
-    ) {
-      return NextResponse.json(
-        { error: "Video generation was cancelled." },
-        { status: 499 }
-      )
-    }
-
-    if (NoVideoGeneratedError.isInstance(error)) {
-      return NextResponse.json(
-        {
-          error:
-            error.message || "Seedance 2.5 failed to generate a valid video.",
-        },
-        { status: 502 }
-      )
-    }
-
-    const message =
+    const status =
+      typeof error === "object" &&
+      error !== null &&
+      "status" in error &&
+      typeof error.status === "number"
+        ? error.status
+        : 500
+    const rawMessage =
       error instanceof Error
         ? error.message
-        : "Unexpected error during video generation."
-    return NextResponse.json({ error: message }, { status: 500 })
+        : "Failed to enqueue Trigger.dev video generation task."
+    const message =
+      status === 401
+        ? "Trigger.dev rejected TRIGGER_SECRET_KEY (401 Invalid API key). Check the Development key in .env.local."
+        : rawMessage
+
+    return NextResponse.json({ error: message }, { status })
   }
 }
