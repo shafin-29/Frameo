@@ -6,20 +6,27 @@ import type { CameraPreset } from "@/lib/frameo-data"
 interface PresetCardProps {
   preset: CameraPreset
   href?: string
+  selected?: boolean
+  onClick?: () => void
   className?: string
 }
 
 export function PresetCard({
   preset,
   href = "/video/presets",
+  selected,
+  onClick,
   className,
 }: PresetCardProps) {
+  const isSelected = selected ?? preset.selected
+
   return (
     <Link
       href={href}
+      onClick={onClick}
       className={cn(
         "group relative flex aspect-[3/4] flex-col justify-end overflow-hidden rounded-xl border p-4 transition-all",
-        preset.selected
+        isSelected
           ? "border-primary ring-1 ring-primary"
           : "border-border/70 hover:border-foreground/30",
         className
@@ -30,7 +37,7 @@ export function PresetCard({
       <span
         className={cn(
           "relative text-xs font-bold tracking-wider uppercase",
-          preset.selected ? "text-primary" : "text-foreground"
+          isSelected ? "text-primary" : "text-foreground"
         )}
       >
         {preset.name}
