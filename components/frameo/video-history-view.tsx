@@ -108,10 +108,15 @@ export function VideoHistoryView() {
             )
           }
 
-          const estimatedProgress = Math.min(
+          const elapsedProgress = Math.min(
             95,
             Math.max(8, Math.round(((item.elapsedSeconds ?? 0) / 90) * 90) + 8)
           )
+          const estimatedProgress =
+            item.stage === "generating"
+              ? Math.max(item.progress ?? 25, elapsedProgress)
+              : Math.max(item.progress ?? 8, elapsedProgress)
+          const statusLabel = item.stage ?? item.runStatus?.toLowerCase() ?? "in progress"
 
           return (
             <div
@@ -133,7 +138,7 @@ export function VideoHistoryView() {
                       GENERATING YOUR VIDEO
                     </h2>
                     <p className="text-xs text-muted-foreground">
-                      {item.modelLabel} via Vercel AI Gateway ·{" "}
+                      {item.modelLabel} via Trigger.dev ({statusLabel}) ·{" "}
                       {item.elapsedSeconds ?? 0}s elapsed
                     </p>
                   </div>
@@ -240,7 +245,9 @@ export function VideoHistoryView() {
                   {item.status === "in-progress" && (
                     <div className="flex items-center gap-1.5 text-xs font-medium text-primary">
                       <span className="size-1.5 rounded-full bg-primary" />
-                      <span>In progress</span>
+                      <span className="capitalize">
+                        {item.stage ?? "In progress"}
+                      </span>
                     </div>
                   )}
 

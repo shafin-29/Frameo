@@ -3,11 +3,13 @@
 import * as React from "react"
 import { useRouter } from "next/navigation"
 
+import { VideoRunWatcher } from "@/components/frameo/video-run-watcher"
 import { STUDIO_PRESETS, type CameraPreset } from "@/lib/frameo-data"
 import {
   getSeedanceModelSpec,
   type GeneratedVideoPayload,
   type SeedanceModelId,
+  type TriggerVideoGenerationResponse,
   type VideoAspectRatio,
   type VideoResolutionTier,
 } from "@/lib/video-models"
@@ -15,6 +17,11 @@ import {
 export interface StudioVideoItem {
   id: string
   status: "in-progress" | "completed" | "error"
+  runId?: string
+  publicAccessToken?: string
+  runStatus?: string
+  stage?: string
+  progress?: number
   model: string
   modelLabel: string
   presetName: string
@@ -111,7 +118,7 @@ export function VideoStudioProvider({
     React.useState<StudioVideoItem[]>(INITIAL_HISTORY)
   const [formError, setFormError] = React.useState<string | null>(null)
 
-  const controllersRef = React.useRef<Map<string, AbortController>>(new Map())
+  const cancelledJobsRef = React.useRef<Set<string>>(new Set())
 
   const setModel = React.useCallback((nextModel: SeedanceModelId) => {
     setModelState(nextModel)
@@ -143,14 +150,92 @@ export function VideoStudioProvider({
     return () => window.clearInterval(interval)
   }, [isGenerating])
 
-  const cancelGeneration = React.useCallback((id: string) => {
-    const controller = controllersRef.current.get(id)
-    if (controller) {
-      controller.abort()
-      controllersRef.current.delete(id)
-    }
-    setGenerations((prev) => prev.filter((item) => item.id !== id))
+  const handleRunProgress = React.useCallback(
+    (
+      jobId: string,
+      update: { runStatus: string; stage?: string; progress?: number }
+    ) => {
+      setGenerations((prev) =>
+        prev.map((item) =>
+          item.id === jobId && item.status === "in-progress"
+            ? {
+                ...item,
+                runStatus: update.runStatus,
+                stage: update.stage ?? item.stage,
+                progress: update.progress ?? item.progress,
+              }
+            : item
+        )
+      )
+    },
+    []
+  )
+
+  const handleRunCompleted = React.useCallback(
+    (jobId: string, data: GeneratedVideoPayload) => {
+      setGenerations((prev) =>
+        prev.map((item) =>
+          item.id === jobId
+            ? {
+                ...item,
+                status: "completed",
+                runStatus: "COMPLETED",
+                stage: "completed",
+                progress: 100,
+                model: data.model,
+                modelLabel: data.modelLabel,
+                duration: data.duration,
+                aspectRatio: data.aspectRatio,
+                resolution: data.resolution,
+                generateAudio: data.generateAudio,
+                timestamp: data.createdAt,
+                videoUrl: data.dataUrl,
+              }
+            : item
+        )
+      )
+    },
+    []
+  )
+
+  const handleRunFailed = React.useCallback(
+    (jobId: string, errorMessage: string) => {
+      setGenerations((prev) =>
+        prev.map((item) =>
+          item.id === jobId
+            ? {
+                ...item,
+                status: "error",
+                runStatus: "FAILED",
+                errorMessage,
+              }
+            : item
+        )
+      )
+    },
+    []
+  )
+
+  const handleRunCancelled = React.useCallback((jobId: string) => {
+    setGenerations((prev) => prev.filter((item) => item.id !== jobId))
   }, [])
+
+  const cancelGeneration = React.useCallback(
+    (id: string) => {
+      cancelledJobsRef.current.add(id)
+      const target = generations.find((item) => item.id === id)
+      setGenerations((prev) => prev.filter((item) => item.id !== id))
+
+      if (target?.runId) {
+        void fetch(`/api/video/runs/${encodeURIComponent(target.runId)}`, {
+          method: "DELETE",
+        }).catch(() => {
+          // Ignore network errors while cancelling UI state.
+        })
+      }
+    },
+    [generations]
+  )
 
   const dismissGeneration = React.useCallback((id: string) => {
     setGenerations((prev) => prev.filter((item) => item.id !== id))
@@ -170,8 +255,6 @@ export function VideoStudioProvider({
     setFormError(null)
     const jobId = `job-${Date.now()}`
     const spec = getSeedanceModelSpec(model)
-    const controller = new AbortController()
-    controllersRef.current.set(jobId, controller)
 
     const effectivePrompt =
       selectedPreset.id !== "general"
@@ -181,6 +264,9 @@ export function VideoStudioProvider({
     const pendingItem: StudioVideoItem = {
       id: jobId,
       status: "in-progress",
+      runStatus: "TRIGGERING",
+      stage: "enqueuing",
+      progress: 5,
       model,
       modelLabel: spec.label,
       presetName: selectedPreset.name,
@@ -200,7 +286,6 @@ export function VideoStudioProvider({
       const response = await fetch("/api/video/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
         body: JSON.stringify({
           prompt: effectivePrompt,
           model,
@@ -219,21 +304,30 @@ export function VideoStudioProvider({
       })
 
       const data = (await response.json()) as
-        | GeneratedVideoPayload
+        | TriggerVideoGenerationResponse
         | { error?: string }
 
-      if (!response.ok || !("dataUrl" in data)) {
+      if (!response.ok || !("runId" in data) || !data.publicAccessToken) {
         const message =
           "error" in data && typeof data.error === "string"
             ? data.error
             : `Generation failed with status ${response.status}.`
-        setGenerations((prev) =>
-          prev.map((item) =>
-            item.id === jobId
-              ? { ...item, status: "error", errorMessage: message }
-              : item
+        if (!cancelledJobsRef.current.has(jobId)) {
+          setGenerations((prev) =>
+            prev.map((item) =>
+              item.id === jobId
+                ? { ...item, status: "error", errorMessage: message }
+                : item
+            )
           )
-        )
+        }
+        return
+      }
+
+      if (cancelledJobsRef.current.has(jobId)) {
+        void fetch(`/api/video/runs/${encodeURIComponent(data.runId)}`, {
+          method: "DELETE",
+        }).catch(() => {})
         return
       }
 
@@ -242,25 +336,29 @@ export function VideoStudioProvider({
           item.id === jobId
             ? {
                 ...item,
-                status: "completed",
-                model: data.model,
-                modelLabel: data.modelLabel,
-                duration: data.duration,
-                aspectRatio: data.aspectRatio,
-                resolution: data.resolution,
-                generateAudio: data.generateAudio,
-                timestamp: data.createdAt,
-                videoUrl: data.dataUrl,
+                runId: data.runId,
+                publicAccessToken: data.publicAccessToken,
+                runStatus: "QUEUED",
+                stage: "queued",
+                progress: 8,
+                model: data.request.model,
+                modelLabel: data.request.modelLabel,
+                duration: data.request.duration,
+                aspectRatio: data.request.aspectRatio,
+                resolution: data.request.resolution,
+                generateAudio: data.request.generateAudio,
               }
             : item
         )
       )
     } catch (error) {
-      if (error instanceof Error && error.name === "AbortError") {
+      if (cancelledJobsRef.current.has(jobId)) {
         return
       }
       const message =
-        error instanceof Error ? error.message : "Network error during generation."
+        error instanceof Error
+          ? error.message
+          : "Network error while triggering generation."
       setGenerations((prev) =>
         prev.map((item) =>
           item.id === jobId
@@ -268,8 +366,6 @@ export function VideoStudioProvider({
             : item
         )
       )
-    } finally {
-      controllersRef.current.delete(jobId)
     }
   }, [
     prompt,
@@ -373,6 +469,27 @@ export function VideoStudioProvider({
 
   return (
     <VideoStudioContext.Provider value={value}>
+      {generations
+        .filter(
+          (item): item is StudioVideoItem & {
+            runId: string
+            publicAccessToken: string
+          } =>
+            item.status === "in-progress" &&
+            Boolean(item.runId && item.publicAccessToken)
+        )
+        .map((item) => (
+          <VideoRunWatcher
+            key={item.runId}
+            jobId={item.id}
+            runId={item.runId}
+            publicAccessToken={item.publicAccessToken}
+            onProgress={handleRunProgress}
+            onCompleted={handleRunCompleted}
+            onFailed={handleRunFailed}
+            onCancelled={handleRunCancelled}
+          />
+        ))}
       {children}
     </VideoStudioContext.Provider>
   )

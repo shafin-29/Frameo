@@ -42,3 +42,6 @@ next-env.d.ts
 
 # UI Refrence Images
 /ui
+
+# Trigger.dev
+.trigger
